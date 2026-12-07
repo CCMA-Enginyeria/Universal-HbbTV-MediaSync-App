@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Sync Web Player · dash.js</title>
-<script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
+<!-- Pinned: dash.js 5 changed live seek() semantics under "latest" unnoticed. -->
+<script src="https://cdn.dashjs.org/v5.3.0/dash.all.min.js"></script>
 <script src="SyncController.js"></script>
 <style>
   html,body{height:100%;margin:0;padding:0;overflow:hidden;background:#05070d;color:#e8edff;
@@ -46,6 +47,13 @@
     padding:10px 14px;border-radius:10px;background:rgba(180,40,60,.18);
     border:1px solid rgba(220,80,100,.4);color:#ffd9df;font-size:13px;text-align:center;}
   #err.show{display:block;}
+  /* Shown when WebKit refuses to start playback without a tap (iOS Low Power Mode
+     ignores the host's autoplay permission). Icon only: the page is not localized. */
+  #tapToPlay{position:fixed;inset:0;z-index:8;display:none;align-items:center;justify-content:center;
+    background:rgba(5,7,13,.55);border:0;padding:0;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+  #tapToPlay.show{display:flex;}
+  #tapToPlay span{width:88px;height:88px;border-radius:50%;background:rgba(232,237,255,.92);
+    color:#05070d;font-size:40px;line-height:88px;text-indent:6px;box-shadow:0 0 40px rgba(80,120,255,.45);}
   /* Compact layout when the host docks the player in a short strip. */
   @media (max-height:260px){
     #nowplaying{gap:4px;padding:8px;}
@@ -68,6 +76,8 @@
     <div id="hint" class="pulsing">Waiting for sync from the TV…</div>
   </div>
 </div>
+
+<button id="tapToPlay" type="button" aria-label="Play"><span>&#9654;</span></button>
 
 <div id="syncDiag">
   <div class="diagTitle">Presentation sync</div>
@@ -105,6 +115,10 @@
  *   volume — initial volume 0..1
  *   live   — '1' for dynamic (live) manifests
  *   tel    — '1' enables SYNCTEL output and the on-video diagnostics overlay
+ *   rateFallbackMs — ms of continuous correction before a corrective seek (0 = never;
+ *            default 8000 with rate correction, 2000 without)
+ *   rateCorrection — '1' / '0' forces playbackRate correction on / off (default: off on iOS)
+ *   liveDelayFragments — live: segments behind the live edge dash.js allows (default 2)
  */
 (function () {
   'use strict';
@@ -142,6 +156,24 @@
   var SEEK_COOLDOWN_MS = numberParam('seekCooldownMs', 1500);
   var SEEK_LEAD_S = numberParam('seekLeadS', 0.4);
   var CORRECTION_INTERVAL_MS = numberParam('correctionIntervalMs', 250);
+  // iOS WebKit (MSE) at a playbackRate other than 1 snaps the playhead back by
+  // ~50 ms about every second: audible micro-cuts, and the drift barely closes
+  // (measured: 18 % of ticks at rate != 1 against 0.5 % at 1). There the player
+  // stays at 1x and corrects with seeks only. iPadOS reports itself as a Mac.
+  var IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var RATE_CORRECTION = qp('rateCorrection', IS_IOS ? '0' : '1') === '1';
+  // A correction still running after this long ends with a seek, which lands
+  // within tens of milliseconds. With rate correction, small drifts close in a
+  // few seconds, so a longer one is treated as ineffective; without it, the
+  // delay only confirms the drift is not noise.
+  var RATE_FALLBACK_MS = numberParam('rateFallbackMs', RATE_CORRECTION ? 8000 : 2000);
+  // dash.js clamps live seeks to its own live delay (4 segments by default), and
+  // each device places the live edge by its own clock. A TV watching "live" with
+  // the same delay then sits a fraction of a second beyond what the phone may
+  // reach, and every corrective seek lands on the clamp. A shorter delay leaves
+  // the phone room to reach a TV at its live point.
+  var LIVE_DELAY_FRAGMENTS = numberParam('liveDelayFragments', 2);
   // Dev telemetry: when `tel=1`, emit a compact sync record to the host on each
   // correction tick (throttled). The host re-logs it as a `SYNCTEL` line so the
   // tools/sync-dashboard dev tool can render the web player's sync alongside the
@@ -178,6 +210,9 @@
   if (MODE === 'video') { media.setAttribute('controls', ''); }
   media.autoplay = true;
   try { media.volume = isFinite(INIT_VOLUME) ? Math.max(0, Math.min(1, INIT_VOLUME)) : 1; } catch (e) {}
+  // iOS ignores media.volume (always 1), so video without a chosen soundtrack
+  // (volume=0) still played the default audio; muted is honoured everywhere.
+  media.muted = INIT_VOLUME === 0;
   document.body.appendChild(media);
   if (MODE === 'audio') {
     nowplaying.classList.add('show');
@@ -276,6 +311,40 @@
   var controller = new SyncController(CONTROLLER_OPTIONS);
   var seekCooldownUntil = 0;
   var lastTelemetryAt = 0;
+  // Set by `waiting`, cleared by `playing`: a stalled player's time stands still
+  // while the TV advances, so correcting then would read the stall as drift and
+  // seek again before the previous seek could play (a seek loop on iOS WebKit).
+  var stalled = false;
+  // Set when play() is refused (NotAllowedError) until playback starts. A paused
+  // player cannot follow the TV, and correcting would only seek every cooldown.
+  var playBlocked = false;
+  // Start of the current correction (null while locked).
+  var correctingSince = null;
+  // Seek lead adapted to how far the last corrective seek landed from the TV
+  // (time to fetch and decode varies by stream and network).
+  var seekLead = SEEK_LEAD_S;
+  var measureLanding = false;
+  // Presentation time the last seek asked for, and whether the element arrived
+  // there. A seek that lands elsewhere (a target dash.js clamps) says nothing
+  // about the lead and backs off exponentially instead of cutting the audio
+  // every few seconds; one that arrives teaches the lead.
+  var seekTarget = null;
+  var seekMissed = false;
+  // Only corrective seeks teach the lead: a jump past the seek threshold
+  // fetches new segments and lands later, which says nothing about the next
+  // small correction (measured: -0.5..-1.6 s, then 3-4 seeks to recover).
+  var learnFromSeek = false;
+  var seekFailures = 0;
+  var seekBackoffUntil = 0;
+  var elTapToPlay = document.getElementById('tapToPlay');
+  function setPlayBlocked(blocked) {
+    playBlocked = blocked;
+    elTapToPlay.className = blocked ? 'show' : '';
+  }
+  // The tap is the user gesture WebKit asks for; playback continues without one afterwards.
+  elTapToPlay.addEventListener('click', function () {
+    media.play().catch(function () {});
+  });
 
   // Emit a compact sync-telemetry record to the host (schema mirrors the native
   // `SYNCTEL` line so tools/sync-dashboard can parse it unchanged). `src:'web'`
@@ -289,7 +358,7 @@
     var status = res.action === 'seek'
       ? 'seeking'
       : (controller.mode === 'correcting' ? 'adjusting' : 'locked');
-    var appliedRate = res.action === 'rate' ? res.rate : controller.currentRate;
+    var appliedRate = media.playbackRate;
     postToHost({
       type: 'synctel',
       payload: {
@@ -306,31 +375,50 @@
         spd: anchor.speed,
         state: haveData ? 'synchronized' : null,
         src: 'web',
+        au: currentAudioLabel(),
+        mu: media.muted,
       },
     });
   }
 
+  // dash.js 5 lists roles as descriptors ({schemeIdUri, value}), older versions
+  // as strings. The host calls a track with an Accessibility descriptor
+  // 'description', as its own manifest parser does.
+  function trackRoles(track) {
+    var roles = (track.roles || []).map(function (r) { return typeof r === 'string' ? r : r && r.value; });
+    if (track.accessibility && track.accessibility.length) roles.push('description');
+    return roles;
+  }
+  function sameLanguage(track, iso) {
+    return !iso || (!!track.lang && track.lang.toLowerCase() === iso.toLowerCase());
+  }
+
+  // The host's index counts this kind's tracks in manifest order, as dash.js
+  // does, so it names the exact track; language and role only back it up when
+  // the index does not fit (a period with other tracks, an older host).
   function pickTrack(kind, iso, role, index) {
     var tracks = [];
     try { tracks = player.getTracksFor(kind) || []; } catch (e) { return; }
     if (!tracks.length) return;
     var chosen = null;
-    if (iso) {
-      for (var i = 0; i < tracks.length; i++) {
-        if (tracks[i].lang && tracks[i].lang.toLowerCase() === iso.toLowerCase()) {
-          // Prefer a role match when several tracks share the language.
-          if (!chosen) chosen = tracks[i];
-          var roles = tracks[i].roles || [];
-          if (role && roles.indexOf(role) !== -1) { chosen = tracks[i]; break; }
-        }
-      }
+    if (index >= 0 && index < tracks.length && sameLanguage(tracks[index], iso)) chosen = tracks[index];
+    for (var i = 0; !chosen && iso && i < tracks.length; i++) {
+      if (sameLanguage(tracks[i], iso) && (!role || trackRoles(tracks[i]).indexOf(role) !== -1)) chosen = tracks[i];
     }
-    if (!chosen && index >= 0 && index < tracks.length) {
-      chosen = tracks[index];
+    for (var j = 0; !chosen && iso && j < tracks.length; j++) {
+      if (sameLanguage(tracks[j], iso)) chosen = tracks[j];
     }
+    if (!chosen && index >= 0 && index < tracks.length) chosen = tracks[index];
     if (chosen) {
       try { player.setCurrentTrack(chosen); } catch (e) {}
     }
+  }
+
+  function currentAudioLabel() {
+    try {
+      var track = player && player.getCurrentTrackFor('audio');
+      return track ? (track.lang || '') + '#' + (track.index != null ? track.index : '') : null;
+    } catch (e) { return null; }
   }
 
   function selectTrack() {
@@ -343,11 +431,20 @@
     if (!MPD_URL) { showError('Missing MPD URL'); return; }
     try {
       player = dashjs.MediaPlayer().create();
-      player.updateSettings({ streaming: { buffer: { fastSwitchEnabled: true } } });
+      var streaming = { buffer: { fastSwitchEnabled: true } };
+      if (IS_LIVE) streaming.delay = { liveDelayFragmentCount: LIVE_DELAY_FRAGMENTS };
+      player.updateSettings({ streaming: streaming });
       player.initialize(media, MPD_URL, true);
       player.on(dashjs.MediaPlayer.events.ERROR, function (e) {
         var msg = (e && e.error && (e.error.message || e.error)) || 'DASH error';
         showError('' + msg);
+      });
+      media.addEventListener('waiting', function () { stalled = true; });
+      media.addEventListener('playing', function () { stalled = false; setPlayBlocked(false); });
+      // Like the native corrector: the filtered drift from before a seek is stale.
+      media.addEventListener('seeked', function () {
+        controller.reset();
+        if (seekTarget != null) seekMissed = Math.abs(playerCurrentTimeAsPresentation() - seekTarget) > 0.25;
       });
       player.on(dashjs.MediaPlayer.events.PLAYBACK_ERROR, function (e) {
         showError('Playback error');
@@ -365,6 +462,9 @@
     }
   }
 
+  function playerCurrentTimeAsPresentation() {
+    try { return player ? player.time() : media.currentTime; } catch (e) { return media.currentTime; }
+  }
   function playerCurrentTime() {
     try {
       if (IS_LIVE && player && typeof player.timeAsUTC === 'function') return player.timeAsUTC();
@@ -372,9 +472,17 @@
     }
     catch (e) { return media.currentTime; }
   }
+  // `sec` is a presentation time (what player.time() returns). On live, dash.js 5
+  // seek() takes a time relative to the DVR window start and clamps anything past
+  // the end to the live edge, so every live correction landed on the live edge;
+  // seekToPresentationTime() takes the presentation time itself.
   function safeSeek(sec) {
     if (!player || sec == null || !isFinite(sec) || sec < 0) return;
-    try { player.seek(sec); seekCooldownUntil = now() + 1500; }
+    try {
+      if (IS_LIVE && typeof player.seekToPresentationTime === 'function') player.seekToPresentationTime(sec);
+      else player.seek(sec);
+      seekCooldownUntil = now() + 1500;
+    }
     catch (e) { try { media.currentTime = sec; } catch (e2) {} }
   }
 
@@ -385,11 +493,16 @@
     if (tgt == null) return;
 
     // Reconcile play/pause with the TV.
-    if (anchor.isPlaying && media.paused) { media.play().catch(function () {}); }
+    if (anchor.isPlaying && media.paused) {
+      media.play().catch(function (e) {
+        if (e && e.name === 'NotAllowedError') setPlayBlocked(true);
+      });
+    }
     else if (!anchor.isPlaying && !media.paused) { media.pause(); }
-    if (!anchor.isPlaying) return;
-
+    if (!anchor.isPlaying || (playBlocked && media.paused)) { correctingSince = null; return; }
     if (now() < seekCooldownUntil) return;
+    // Mirrors the native corrector's isBuffering guard (HAVE_FUTURE_DATA = 3).
+    if (media.seeking || stalled || media.readyState < 3) return;
 
     var playerTime = playerCurrentTime();
     var res = controller.update({
@@ -397,13 +510,36 @@
       tvTime: tgt,
       seekThresholdS: IS_LIVE ? 5 : 2,
     });
+    if (measureLanding) {
+      measureLanding = false;
+      if (!seekMissed) {
+        seekFailures = 0;
+        if (learnFromSeek && Math.abs(res.drift) < 3) seekLead = Math.max(0, Math.min(2, seekLead - res.drift * 0.5));
+      } else {
+        seekFailures++;
+        seekBackoffUntil = now() + Math.min(60000, 5000 * Math.pow(2, seekFailures - 1));
+      }
+    }
+    if (res.action !== 'seek' && controller.mode === 'correcting') {
+      if (correctingSince == null) correctingSince = now();
+      else if (RATE_FALLBACK_MS > 0 && now() - correctingSince > RATE_FALLBACK_MS && now() >= seekBackoffUntil) {
+        res = { action: 'seek', rate: 1, drift: res.drift, filteredDrift: res.filteredDrift, corrective: true };
+      }
+    } else if (res.action !== 'seek') {
+      correctingSince = null;
+    }
     emitTelemetry(res, playerTime, tgt);
     if (res.action === 'seek') {
+      correctingSince = null;
       controller.reset();
       var seekBase = IS_LIVE ? player.time() - res.drift : tgt;
-      safeSeek(seekBase + SEEK_LEAD_S);
+      seekTarget = seekBase + seekLead;
+      seekMissed = false;
+      learnFromSeek = !!res.corrective;
+      safeSeek(seekTarget);
+      measureLanding = true;
       media.playbackRate = 1.0;
-    } else if (res.action === 'rate') {
+    } else if (res.action === 'rate' && RATE_CORRECTION) {
       try { media.playbackRate = res.rate; } catch (e) {}
     }
   }
