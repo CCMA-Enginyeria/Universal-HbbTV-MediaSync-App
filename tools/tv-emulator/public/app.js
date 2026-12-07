@@ -83,6 +83,7 @@
     if (player) player.reset();
     player = dashjs.MediaPlayer().create();
     player.initialize(video, contentId, !!autoPlay);
+    dvrElement.classList.add('hidden');
     postState({ contentId: contentId, positionSeconds: 0, paused: !autoPlay, playbackRate: 1 })
       .then(updateCompanionContent)
       .catch(function () {});
@@ -173,6 +174,58 @@
       playbackRate: video.playbackRate || 1,
     }).catch(function () {});
   }
+
+  // Timeshift for live programmes, so the TV can sit behind the live edge like a
+  // real receiver. Times are presentation times (what video.currentTime and
+  // CSS-TS report); seekToPresentationTime clamps to the playable window.
+  var dvrElement = document.getElementById('dvr');
+  var dvrRange = document.getElementById('dvr-range');
+  var dvrBehind = document.getElementById('dvr-behind');
+  var dvrDragging = false;
+
+  function liveWindow() {
+    try {
+      // Both throw until playback is initialized.
+      if (!player || !player.isReady() || !player.isDynamic()) return null;
+      var dvr = player.getDvrWindow();
+      if (!dvr || !isFinite(dvr.start) || !isFinite(dvr.end)) return null;
+      return { start: dvr.start, live: dvr.end - (player.getTargetLiveDelay() || 0) };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function seekLive(target) {
+    var range = liveWindow();
+    if (!range) return;
+    player.seekToPresentationTime(Math.max(range.start, Math.min(range.live, target)));
+  }
+
+  function updateDvr() {
+    var range = liveWindow();
+    dvrElement.classList.toggle('hidden', !range);
+    if (!range) return;
+    dvrRange.min = range.start;
+    dvrRange.max = range.live;
+    if (!dvrDragging) dvrRange.value = video.currentTime;
+    dvrBehind.textContent = Math.max(0, range.live - video.currentTime).toFixed(1) + ' s behind live';
+  }
+
+  document.querySelectorAll('[data-dvr-step]').forEach(function (button) {
+    button.addEventListener('click', function () {
+      seekLive(video.currentTime + Number(button.getAttribute('data-dvr-step')));
+    });
+  });
+  document.getElementById('dvr-live').addEventListener('click', function () {
+    var range = liveWindow();
+    if (range) seekLive(range.live);
+  });
+  dvrRange.addEventListener('input', function () { dvrDragging = true; });
+  dvrRange.addEventListener('change', function () {
+    dvrDragging = false;
+    seekLive(Number(dvrRange.value));
+  });
+  setInterval(updateDvr, 500);
 
   ['play', 'pause', 'seeked', 'ratechange', 'ended'].forEach(function (eventName) {
     video.addEventListener(eventName, pushPlaybackState);
