@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MediaSync TV Emulator</title>
   <link rel="stylesheet" href="/tv/styles.css">
-  <script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
+  <script src="https://cdn.dashjs.org/v5.3.0/dash.all.min.js"></script>
   <script src="/tv/hbbtv-mediasync-compat.js"></script>
 </head>
 <body>
@@ -30,6 +30,16 @@
         <span id="mode-label">Native DVB-CSS</span>
       </div>
     </section>
+
+    <!-- Live streams only: the native controls cannot scrub an MSE live stream. -->
+    <div id="dvr" class="dvr hidden" aria-label="Live timeshift">
+      <button type="button" data-dvr-step="-60">−60 s</button>
+      <button type="button" data-dvr-step="-10">−10 s</button>
+      <input id="dvr-range" type="range" min="0" max="0" step="0.1" value="0" aria-label="Position in the live window">
+      <button type="button" data-dvr-step="10">+10 s</button>
+      <button type="button" id="dvr-live">Live</button>
+      <span id="dvr-behind">0 s behind live</span>
+    </div>
 
     <section class="control-band">
       <div class="programme-panel">
