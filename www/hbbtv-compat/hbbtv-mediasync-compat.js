@@ -171,6 +171,10 @@
     this.urls = null;
     this.running = false;
     this.connectedClients = []; // [{ ws, type }]
+    // Unpaired listener socket waiting for the next companion, per channel type.
+    // Tracked so stop() can close it: otherwise it outlives the server and the
+    // App2App broker may pair a companion with a stopped instance.
+    this.listeningSockets = {};
     this.deviceCountListeners = [];
     this.tsHeartbeatTimer = null;
     this.mediaListeners = null;
@@ -271,6 +275,17 @@
       } catch (e) { /* ignore */ }
     }
     this.connectedClients = [];
+
+    // Close the listeners still waiting for a companion. Their onclose handler
+    // does not recreate them because the server is no longer running.
+    for (var type in this.listeningSockets) {
+      if (!Object.prototype.hasOwnProperty.call(this.listeningSockets, type)) continue;
+      try {
+        this.listeningSockets[type].close();
+      } catch (e) { /* ignore */ }
+    }
+    this.listeningSockets = {};
+
     this.notifyConnectedDeviceCount();
   };
 
@@ -495,19 +510,24 @@
         console.error('MediaSyncCompat ' + type + ': cannot open', wsUrl, e && e.message);
         return;
       }
+      self.listeningSockets[type] = ws;
 
       ws.onopen = function () {
         console.log('MediaSyncCompat ' + type + ': waiting for clients on', channel);
       };
 
       ws.onclose = function () {
+        var wasListening = self.listeningSockets[type] === ws;
+        if (wasListening) delete self.listeningSockets[type];
         var idx = self.indexOfClient(ws);
         if (idx >= 0) {
           self.connectedClients.splice(idx, 1);
           self.notifyConnectedDeviceCount();
         }
-        // Recreate the listener so more clients can pair.
-        if (self.running) {
+        // Recreate the listener only if this socket was the one waiting for
+        // clients: a paired client closing already has a new listener (created
+        // on pairing), and recreating here too would pile up listeners.
+        if (self.running && wasListening) {
           setTimeout(createConnection, 100);
         }
       };
@@ -518,6 +538,13 @@
 
       ws.onmessage = function (evt) {
         if (evt.data === 'pairingcompleted') {
+          // Paired while stop() was closing this socket: do not serve a
+          // companion from a stopped server, it will reconnect.
+          if (!self.running) {
+            try { ws.close(); } catch (e) { /* ignore */ }
+            return;
+          }
+          if (self.listeningSockets[type] === ws) delete self.listeningSockets[type];
           console.log('MediaSyncCompat ' + type + ': client paired');
           self.connectedClients.push({ ws: ws, type: type });
           self.notifyConnectedDeviceCount();
